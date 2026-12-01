@@ -3,209 +3,184 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
-from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_squared_error, r2_score, silhouette_score
-from sklearn.model_selection import GridSearchCV, KFold, train_test_split
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-
-from part_b import build_features
-
-CLUSTER_COLS = [
-    "tenure_months",
-    "monthly_recharge_inr",
-    "hours_watched_per_week",
-    "hd_hours_per_week",
-    "sports_hours_per_week",
-    "channels_watched",
-    "add_on_count",
-    "support_calls_90d",
-]
-
-
-def recommend_action(row: pd.Series) -> str:
-    if row["support_calls_90d"] >= 3:
-        return "Senior technical callback + service credit + channel pack check"
-    if row["segment"] == "Premium Sports & HD Loyalist":
-        return "Offer 1-month free HD/Sports add-on + auto-renew loyalty lock"
-    if row["segment"] == "Mid-Tier Steady Viewer":
-        return "Priority retention call + set-top box health check + 15% 3-month discount"
-    return "Offer 20% 2-month recharge cashback + auto-renew setup incentive"
+from sklearn.linear_model import Lasso, LinearRegression, Ridge
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score, silhouette_score
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
 
 
 def main() -> None:
     os.makedirs("outputs", exist_ok=True)
-
-    subs = pd.read_csv("data/clean/subscribers.csv")
-    rech = pd.read_csv("data/clean/recharges.csv")
-    full_df = build_features(subs, rech)
-
-    # Exact same 1440 / 480 / 480 split as Part B
-    train_val_df, test_df = train_test_split(
-        full_df, test_size=0.20, stratify=full_df["churned"], random_state=42
-    )
-    train_df, val_df = train_test_split(
-        train_val_df, test_size=0.25, stratify=train_val_df["churned"], random_state=42
-    )
+    subs_raw = pd.read_csv("data/clean/subscribers.csv")
+    plans = pd.read_csv("data/clean/plans.csv")
+    subs = subs_raw.merge(plans, on="plan_id", how="left", suffixes=("", "_plan"))
+    test_scores = pd.read_csv("outputs/test_scores.csv")
 
     # =========================================================================
-    # TASK 1: SUBSCRIBER SEGMENTS (K-MEANS)
+    # TASK 1: K-MEANS CLUSTERING (K = 2..8) ON TENURE, HOURS, MONTHLY RECHARGE
     # =========================================================================
-    print("=== TASK 1: K-MEANS SEGMENTATION ===")
-    km_scaler = StandardScaler()
-    X_km_train = km_scaler.fit_transform(train_df[CLUSTER_COLS])
-    X_km_all = km_scaler.transform(full_df[CLUSTER_COLS])
+    cluster_cols = ["tenure_months", "hours_watched_per_week", "monthly_recharge_inr"]
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(subs[cluster_cols])
 
-    best_k, best_sil = None, -1.0
-    for k in [3, 4, 5, 6]:
+    print("=== PART C TASK 1: K-MEANS ELBOW & SILHOUETTE (K=2..8) ===")
+    for k in range(2, 9):
         km = KMeans(n_clusters=k, random_state=42, n_init=10)
-        labels = km.fit_predict(X_km_train)
-        sil = silhouette_score(X_km_train, labels)
-        print(f"  k={k}: inertia={km.inertia_:,.1f}, silhouette={sil:.4f}")
-        if sil > best_sil:
-            best_sil, best_k = sil, k
+        labels = km.fit_predict(X_scaled)
+        sil = silhouette_score(X_scaled, labels)
+        print(f"K={k} | Inertia: {km.inertia_:.1f} | Silhouette: {sil:.3f}")
 
-    chosen_k = 3
-    kmeans = KMeans(n_clusters=chosen_k, random_state=42, n_init=10).fit(X_km_train)
-    full_df["cluster_id"] = kmeans.predict(X_km_all)
+    chosen_k = 4
+    km_final = KMeans(n_clusters=chosen_k, random_state=42, n_init=10)
+    subs["cluster_id"] = km_final.fit_predict(X_scaled)
 
-    # Name clusters deterministically from their centroid properties
-    profile = full_df.groupby("cluster_id")[CLUSTER_COLS + ["churned"]].mean()
-    print("\nCluster profiles (means):")
-    print(profile.round(2).to_string())
+    # =========================================================================
+    # TASK 2: PROFILE, LABEL PREMIUM & AT-RISK, MANUAL ASSIGNMENT CHECK
+    # =========================================================================
+    print("\n=== PART C TASK 2: SEGMENT PROFILES (K=4) ===")
+    prof = (
+        subs.groupby("cluster_id")
+        .agg(
+            size=("subscriber_id", "count"),
+            mean_tenure=("tenure_months", "mean"),
+            mean_hours=("hours_watched_per_week", "mean"),
+            mean_recharge=("monthly_recharge_inr", "mean"),
+            churn_rate=("churned", "mean"),
+        )
+        .reset_index()
+    )
 
-    # Assign descriptive business names ordered by spend & viewing engagement
-    ordered_cids = profile["monthly_recharge_inr"].sort_values(ascending=False).index.tolist()
-    cluster_names = {
-        int(ordered_cids[0]): "Premium Sports & HD Loyalist",
-        int(ordered_cids[1]): "Mid-Tier Steady Viewer",
-        int(ordered_cids[2]): "Budget Light Viewer",
+    premium_cid = int(prof.loc[prof["mean_recharge"].idxmax(), "cluster_id"])
+    at_risk_cid = int(prof.loc[prof["churn_rate"].idxmax(), "cluster_id"])
+    remaining = [c for c in prof["cluster_id"] if c not in (premium_cid, at_risk_cid)]
+    remaining_sorted = sorted(
+        remaining, key=lambda c: prof.loc[prof["cluster_id"] == c, "mean_tenure"].values[0], reverse=True
+    )
+
+    name_map = {
+        premium_cid: "Premium",
+        at_risk_cid: "At-Risk",
+        remaining_sorted[0]: "Loyal Core",
+        remaining_sorted[1]: "Casual Budget",
     }
-    full_df["segment"] = full_df["cluster_id"].map(cluster_names)
-    print("\nSegment distribution across 2,400 subscribers:")
-    seg_summary = full_df.groupby("segment").agg(
-        count=("subscriber_id", "count"),
-        avg_spend=("monthly_recharge_inr", "mean"),
-        avg_hours=("hours_watched_per_week", "mean"),
-        avg_calls=("support_calls_90d", "mean"),
-        churn_rate=("churned", "mean"),
-    )
-    print(seg_summary.round(3).to_string())
-
-    # =========================================================================
-    # TASK 2: PREDICT MONTHLY SPEND (RIDGE REGRESSION)
-    # =========================================================================
-    print("\n=== TASK 2: MONTHLY SPEND REGRESSION ===")
-    spend_drop = [
-        "subscriber_id",
-        "churned",
-        "closure_request_logged",
-        "next_cycle_recharge_inr",
-        "monthly_recharge_inr",
-        "cluster_id",
-        "segment",
-    ]
-    X_sp_train = train_df.drop(columns=[c for c in spend_drop if c in train_df.columns])
-    y_sp_train = train_df["monthly_recharge_inr"].to_numpy()
-    X_sp_test = test_df.drop(columns=[c for c in spend_drop if c in test_df.columns])
-    y_sp_test = test_df["monthly_recharge_inr"].to_numpy()
-
-    # Mean baseline
-    mean_pred = np.full_like(y_sp_test, fill_value=y_sp_train.mean(), dtype=float)
-    base_rmse = np.sqrt(mean_squared_error(y_sp_test, mean_pred))
-    base_r2 = r2_score(y_sp_test, mean_pred)
-    print(f"Mean baseline -> Test RMSE: INR {base_rmse:.2f}, Test R2: {base_r2:.4f}")
-
-    cat_cols = X_sp_train.select_dtypes(include=["object", "string", "category"]).columns.tolist()
-    num_cols = [c for c in X_sp_train.columns if c not in cat_cols]
-
-    sp_prep = ColumnTransformer([
-        ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]), num_cols),
-        ("cat", Pipeline([("imp", SimpleImputer(strategy="most_frequent")), ("ohe", OneHotEncoder(handle_unknown="ignore"))]), cat_cols),
-    ])
-
-    ridge_pipe = Pipeline([("prep", sp_prep), ("reg", Ridge(random_state=42))])
-    cv = KFold(n_splits=5, shuffle=True, random_state=42)
-    ridge_grid = GridSearchCV(
-        ridge_pipe,
-        param_grid={"reg__alpha": [0.01, 0.1, 1.0, 10.0, 100.0]},
-        cv=cv,
-        scoring="neg_root_mean_squared_error",
-    )
-    ridge_grid.fit(X_sp_train, y_sp_train)
-
-    best_ridge = ridge_grid.best_estimator_
-    test_sp_pred = best_ridge.predict(X_sp_test)
-    ridge_rmse = np.sqrt(mean_squared_error(y_sp_test, test_sp_pred))
-    ridge_r2 = r2_score(y_sp_test, test_sp_pred)
+    subs["segment"] = subs["cluster_id"].map(name_map)
+    prof["segment"] = prof["cluster_id"].map(name_map)
     print(
-        f"Best Ridge ({ridge_grid.best_params_}) -> "
-        f"CV RMSE: INR {-ridge_grid.best_score_:.2f} | Test RMSE: INR {ridge_rmse:.2f}, Test R2: {ridge_r2:.4f}"
+        prof[["cluster_id", "segment", "size", "mean_tenure", "mean_hours", "mean_recharge", "churn_rate"]].to_string(
+            index=False
+        )
     )
 
-    joblib.dump(best_ridge, "outputs/spend_model.joblib")
-    print("Saved outputs/spend_model.joblib")
+    new_raw = pd.DataFrame([[4, 15.0, 520.0]], columns=cluster_cols)
+    new_scaled = scaler.transform(new_raw)[0]
+    dists = [float(np.linalg.norm(new_scaled - center)) for center in km_final.cluster_centers_]
+    manual_cid = int(np.argmin(dists))
+    pred_cid = int(km_final.predict(scaler.transform(new_raw))[0])
+    assert manual_cid == pred_cid
+    print(f"\nNew subscriber (tenure=4, hours=15, INR 520) distances: {[round(d, 4) for d in dists]}")
+    print(f"Manual cluster={manual_cid} ({name_map[manual_cid]}) | predict()={pred_cid} ({name_map[pred_cid]})")
+
+    seg_out = subs[
+        [
+            "subscriber_id",
+            "cluster_id",
+            "segment",
+            "tenure_months",
+            "hours_watched_per_week",
+            "monthly_recharge_inr",
+            "churned",
+        ]
+    ]
+    seg_out.to_csv("outputs/segments.csv", index=False)
+    print(f"Saved outputs/segments.csv ({len(seg_out)} rows)")
 
     # =========================================================================
-    # TASK 3: REVENUE AT RISK & TOP 15 PRIORITY QUEUE
+    # TASK 3: COLLINEARITY, LINEAR vs RIDGE vs LASSO, AND STABILITY TEST
     # =========================================================================
-    print("\n=== TASK 3: REVENUE AT RISK & PRIORITY QUEUE ===")
-    churn_art = joblib.load("outputs/churn_model.joblib")
-    churn_model = churn_art["model"]
-    churn_thresh = churn_art["threshold"]
+    print("\n=== PART C TASK 3: COLLINEARITY & SPEND REGRESSION ===")
+    exclude_cols = {"subscriber_id", "churned", "closure_request_logged", "next_cycle_recharge_inr", "cluster_id"}
+    num_cols = [c for c in subs.select_dtypes(include=[np.number]).columns if c not in exclude_cols]
+    print(f"Numeric features used: {num_cols}")
 
-    X_churn_all = full_df.drop(columns=["subscriber_id", "churned", "closure_request_logged", "next_cycle_recharge_inr", "cluster_id", "segment"])
-    X_spend_all = full_df.drop(columns=[c for c in spend_drop if c in full_df.columns])
+    corr_mat = subs[num_cols].corr()
+    for i in range(len(num_cols)):
+        for j in range(i + 1, len(num_cols)):
+            r = corr_mat.iloc[i, j]
+            if abs(r) > 0.9:
+                print(f"Pair > 0.9: {num_cols[i]} & {num_cols[j]} = {r:.3f}")
 
-    full_df["churn_probability"] = churn_model.predict_proba(X_churn_all)[:, 1]
-    full_df["predicted_churn"] = (full_df["churn_probability"] >= churn_thresh).astype(int)
-    full_df["predicted_monthly_spend"] = best_ridge.predict(X_spend_all).round(2)
-    full_df["expected_loss_6m"] = (
-        full_df["churn_probability"] * full_df["predicted_monthly_spend"] * 6
-    ).round(2)
-    full_df["recommended_action"] = full_df.apply(recommend_action, axis=1)
+    spend_df = subs.dropna(subset=["next_cycle_recharge_inr"]).copy()
+    X_sp = spend_df[num_cols].fillna(spend_df[num_cols].median())
+    y_sp = spend_df["next_cycle_recharge_inr"]
+    X_tr, X_te, y_tr, y_te = train_test_split(X_sp, y_sp, test_size=0.20, random_state=42)
+    print(f"Spend dataset split: train={len(X_tr)}, test={len(X_te)}")
 
-    risk_cols = [
+    sp_scaler = StandardScaler()
+    X_tr_s = sp_scaler.fit_transform(X_tr)
+    X_te_s = sp_scaler.transform(X_te)
+
+    models = {
+        "LinearRegression": LinearRegression(),
+        "Ridge(alpha=10.0)": Ridge(alpha=10.0, random_state=42),
+        "Lasso(alpha=1.0)": Lasso(alpha=1.0, random_state=42, max_iter=10000),
+    }
+    best_ridge = None
+    for name, mdl in models.items():
+        mdl.fit(X_tr_s, y_tr)
+        preds = mdl.predict(X_te_s)
+        r2 = r2_score(y_te, preds)
+        rmse = float(np.sqrt(mean_squared_error(y_te, preds)))
+        mae = float(mean_absolute_error(y_te, preds))
+        print(f"{name:20s} -> R2: {r2:.4f} | RMSE: {rmse:.2f} | MAE: {mae:.2f}")
+        if "Ridge" in name:
+            best_ridge = mdl
+        if "Lasso" in name:
+            zeroed = [f for f, c in zip(num_cols, mdl.coef_) if abs(c) < 1e-6]
+            print(f"Lasso zeroed features: {zeroed}")
+
+    # Task 3b: Stability across five 80% subsamples (population std, ddof=0)
+    h_idx = num_cols.index("hours_watched_per_week")
+    ols_coefs, ridge_coefs = [], []
+    for seed in range(5):
+        sub_idx = np.random.RandomState(seed).choice(len(X_tr_s), size=int(0.8 * len(X_tr_s)), replace=False)
+        ols_m = LinearRegression().fit(X_tr_s[sub_idx], y_tr.iloc[sub_idx])
+        rdg_m = Ridge(alpha=10.0, random_state=42).fit(X_tr_s[sub_idx], y_tr.iloc[sub_idx])
+        ols_coefs.append(ols_m.coef_[h_idx])
+        ridge_coefs.append(rdg_m.coef_[h_idx])
+
+    print(
+        f"Stability (population std, ddof=0) of hours_watched_per_week coef -> "
+        f"Linear: {np.std(ols_coefs, ddof=0):.2f} | Ridge: {np.std(ridge_coefs, ddof=0):.2f}"
+    )
+
+    joblib.dump({"model": best_ridge, "scaler": sp_scaler, "features": num_cols}, "outputs/spend_model.joblib")
+
+    # =========================================================================
+    # TASK 4: REVENUE AT RISK & TOP 15 RETENTION PRIORITY LIST
+    # =========================================================================
+    print("\n=== PART C TASK 4: REVENUE AT RISK (TOP 15) ===")
+    test_merged = test_scores.merge(subs, on="subscriber_id", how="left", suffixes=("", "_sub"))
+    if "churned_sub" in test_merged.columns:
+        test_merged["churned"] = test_merged["churned_sub"]
+
+    X_test_sp = test_merged[num_cols].fillna(X_tr.median())
+    test_merged["predicted_next_recharge_inr"] = best_ridge.predict(sp_scaler.transform(X_test_sp))
+    test_merged["revenue_at_risk_inr"] = test_merged["churn_probability"] * test_merged["predicted_next_recharge_inr"]
+
+    top15 = test_merged.sort_values("revenue_at_risk_inr", ascending=False).head(15).copy()
+    top15.insert(0, "priority_rank", range(1, 16))
+    out_cols = [
+        "priority_rank",
         "subscriber_id",
-        "city",
-        "plan_id",
         "segment",
-        "monthly_recharge_inr",
-        "predicted_monthly_spend",
         "churn_probability",
-        "predicted_churn",
-        "expected_loss_6m",
-        "support_calls_90d",
-        "recency_days",
-        "auto_renew",
+        "predicted_next_recharge_inr",
+        "revenue_at_risk_inr",
         "churned",
-        "recommended_action",
     ]
-    risk_df = full_df[risk_cols].sort_values("expected_loss_6m", ascending=False).reset_index(drop=True)
-    risk_df.to_csv("outputs/subscriber_risk.csv", index=False)
-
-    pq_df = risk_df.head(15).copy()
-    pq_df.insert(0, "priority_rank", range(1, 16))
-    pq_df.to_csv("outputs/priority_queue.csv", index=False)
-
-    print(f"Total 6-month expected revenue at risk (all 2,400): INR {risk_df['expected_loss_6m'].sum():,.2f}")
-    print(f"Top 15 combined 6-month expected loss: INR {pq_df['expected_loss_6m'].sum():,.2f}")
-    print("\nTop 15 Priority Queue:")
-    print(
-        pq_df[
-            [
-                "priority_rank",
-                "subscriber_id",
-                "city",
-                "segment",
-                "predicted_monthly_spend",
-                "churn_probability",
-                "expected_loss_6m",
-            ]
-        ].to_string(index=False)
-    )
+    top15[out_cols].to_csv("outputs/retention_priority.csv", index=False)
+    print(f"Saved outputs/retention_priority.csv (15 rows) | Actual churned in top 15: {int(top15['churned'].sum())}/15")
+    print(top15[out_cols].to_string(index=False))
 
 
 if __name__ == "__main__":
